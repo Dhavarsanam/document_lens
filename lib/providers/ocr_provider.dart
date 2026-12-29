@@ -7,8 +7,8 @@ import 'package:document_lens/services/tesseract_ocr_service.dart';
 import 'package:document_lens/services/translation_service.dart';
 import 'package:document_lens/services/groq_ocr_service.dart';
 import 'package:document_lens/services/text_ordering_service.dart';
-import 'package:document_lens/services/obstruction_checker_service.dart';
 import 'package:document_lens/core/constants/app_constants.dart';
+import 'dart:async';
 import 'dart:io';
 
 enum OcrStatus { idle, picking, processing, done, error }
@@ -73,6 +73,15 @@ class OcrProvider extends ChangeNotifier {
   TranslationStatus _translationStatus = TranslationStatus.idle;
   String _translationError = '';
   bool _showTranslation = false;
+  // Live status text while translating ("Downloading model…",
+  // "Translating 3/12…") so a slow first run doesn't look frozen.
+  String _translationProgress = '';
+  // Finished translations for the CURRENT scan, keyed by target language,
+  // so re-tapping a language you already translated is instant.
+  final Map<String, String> _translationCache = {};
+  // Target languages whose cached translation came from the online
+  // fallback (text left the device) — surfaced in the UI.
+  final Set<String> _onlineLangs = {};
 
   OcrStatus get status => _status;
   String get extractedText => _extractedText;
@@ -88,6 +97,11 @@ class OcrProvider extends ChangeNotifier {
   String get translatedText => _translatedText;
   TranslationStatus get translationStatus => _translationStatus;
   String get translationError => _translationError;
+  String get translationProgress => _translationProgress;
+  /// Whether the translation currently shown was produced by the online
+  /// fallback rather than the on-device model.
+  bool get translatedOnline => _onlineLangs
+      .contains(_targetLanguage.isNotEmpty ? _targetLanguage : 'tamil');
   bool get showTranslation => _showTranslation;
   bool get usedGroqForLastScan => _usedGroqForLastScan;
   bool get hasGroqApiKey => GroqOcrService.hasApiKey;
@@ -117,6 +131,8 @@ class OcrProvider extends ChangeNotifier {
     _selectedLanguage = langCode;
     // A fresh scan language invalidates any translation that was showing.
     _targetLanguage = '';
+    _translationCache.clear();
+    _onlineLangs.clear();
     _translatedText = '';
     _translationStatus = TranslationStatus.idle;
     _showTranslation = false;
@@ -153,8 +169,18 @@ class OcrProvider extends ChangeNotifier {
       return;
     }
 
+    final cached = _translationCache[langCode];
+    if (cached != null) {
+      _translatedText = cached;
+      _translationStatus = TranslationStatus.done;
+      _translationError = '';
+      notifyListeners();
+      return;
+    }
+
     _translationStatus = TranslationStatus.translating;
     _translationError = '';
+    _translationProgress = 'Translating…';
     notifyListeners();
 
     try {
@@ -162,7 +188,15 @@ class OcrProvider extends ChangeNotifier {
         text: _extractedText,
         sourceLanguageCode: _selectedLanguage,
         targetLanguageCode: langCode,
+        onProgress: (m) {
+          _translationProgress = m;
+          notifyListeners();
+        },
       );
+      _translationCache[langCode] = _translatedText;
+      if (TranslationService.lastTranslationWasOnline) {
+        _onlineLangs.add(langCode);
+      }
       _translationStatus = TranslationStatus.done;
     } on UnsupportedError catch (e) {
       _translationStatus = TranslationStatus.error;
@@ -170,10 +204,22 @@ class OcrProvider extends ChangeNotifier {
           e.message ?? 'Translation into this language is not supported yet.';
     } catch (e) {
       _translationStatus = TranslationStatus.error;
-      _translationError =
-      'Translation failed. Check your internet connection and try again.';
+      _translationError = _describeTranslationError(e);
     }
     notifyListeners();
+  }
+
+  String _describeTranslationError(Object e) {
+    debugPrint('Translation error: $e');
+    if (e is TimeoutException) {
+      return 'Downloading the language model took too long. Connect to '
+          'Wi-Fi (and turn off battery saver), then try again.';
+    }
+    if (e is StateError || e.toString().contains('No existing model file')) {
+      return 'The language model could not be downloaded. Connect to Wi-Fi '
+          'and try again.';
+    }
+    return 'Translation failed: ${e.toString().split('\n').first}';
   }
 
   Future<void> pickFromCamera() async {
@@ -268,6 +314,8 @@ class OcrProvider extends ChangeNotifier {
     // clear it so the UI doesn't show stale translated text next to new
     // OCR text.
     _targetLanguage = '';
+    _translationCache.clear();
+    _onlineLangs.clear();
     _translatedText = '';
     _translationStatus = TranslationStatus.idle;
     _translationError = '';
@@ -275,24 +323,6 @@ class OcrProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // ✅ Block OCR outright if a finger/hand/other object is covering
-      // part of the document — checked on the ORIGINAL color photo
-      // (never the grayscale OCR-enhanced copy, which hides skin tone).
-      // Every capture path (camera, gallery, Smart Stabilizer, Edge
-      // Detection, Image Enhancement) funnels through _processImage, so
-      // this one check covers all of them — Groq and on-device alike —
-      // and a covered document never reaches either OCR engine.
-      final obstruction =
-      await ObstructionCheckerService.checkObstruction(_selectedImage!);
-      if (obstruction.hasObstruction) {
-        _status = OcrStatus.error;
-        _isObstructionError = true;
-        _errorMessage = '${obstruction.reason} '
-            'Please retake the photo without anything covering the document.';
-        notifyListeners();
-        return;
-      }
-
       // ✅ Groq cloud OCR (optional) — tried FIRST when the person has
       // an API key in Settings. Unlike ML Kit's script-only recognition,
       // this actually understands the target language, so switching
@@ -415,13 +445,23 @@ class OcrProvider extends ChangeNotifier {
 
     _translationStatus = TranslationStatus.translating;
     _translationError = '';
+    _translationProgress = 'Translating…';
     notifyListeners();
 
     try {
-      _translatedText = await TranslationService.translateToTamil(
+      _translatedText = await TranslationService.translateText(
         text: _extractedText,
         sourceLanguageCode: _selectedLanguage,
+        targetLanguageCode: 'tamil',
+        onProgress: (m) {
+          _translationProgress = m;
+          notifyListeners();
+        },
       );
+      _translationCache['tamil'] = _translatedText;
+      if (TranslationService.lastTranslationWasOnline) {
+        _onlineLangs.add('tamil');
+      }
       _translationStatus = TranslationStatus.done;
       _showTranslation = true;
     } on UnsupportedError catch (e) {
@@ -429,7 +469,7 @@ class OcrProvider extends ChangeNotifier {
       _translationError = e.message ?? 'Translation not supported for this language.';
     } catch (e) {
       _translationStatus = TranslationStatus.error;
-      _translationError = 'Translation failed. Check your internet connection and try again.';
+      _translationError = _describeTranslationError(e);
     }
     notifyListeners();
   }
@@ -473,6 +513,8 @@ class OcrProvider extends ChangeNotifier {
     _selectedImage = null;
     _usedGroqForLastScan = false;
     _targetLanguage = '';
+    _translationCache.clear();
+    _onlineLangs.clear();
     _translatedText = '';
     _translationStatus = TranslationStatus.idle;
     _translationError = '';

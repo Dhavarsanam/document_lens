@@ -12,6 +12,7 @@ import 'package:document_lens/providers/smart_memory_provider.dart';
 import 'package:document_lens/providers/notebook_provider.dart';
 import 'package:document_lens/models/notebook_model.dart';
 import 'package:document_lens/services/auto_naming_service.dart';
+import 'package:document_lens/services/translation_service.dart';
 import 'package:document_lens/core/constants/app_constants.dart';
 
 class OcrResultScreen extends StatefulWidget {
@@ -117,6 +118,12 @@ class _OcrResultScreenState extends State<OcrResultScreen> {
     final isTranslating =
         _ocrProvider.translationStatus == TranslationStatus.translating;
     final current = _ocrProvider.targetLanguage;
+    // Sanskrit/Nepali have no ML Kit translation model — translating FROM
+    // them, or INTO them, always fails. If the document was scanned in one
+    // of those, translation isn't possible at all; otherwise just hide
+    // those two as targets so no chip is a guaranteed dead end.
+    final sourceSupported =
+        TranslationService.isSupported(_ocrProvider.selectedLanguage);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -144,24 +151,32 @@ class _OcrResultScreenState extends State<OcrResultScreen> {
               ),
             const SizedBox(width: 8),
             if (isTranslating)
-              Row(
-                children: const [
-                  SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                  SizedBox(width: 6),
-                  Text('Translating…',
-                      style: TextStyle(fontSize: 11.5, color: Colors.blue)),
-                ],
+              Flexible(
+                child: Row(
+                  children: [
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(_ocrProvider.translationProgress,
+                          style: const TextStyle(
+                              fontSize: 11.5, color: Colors.blue)),
+                    ),
+                  ],
+                ),
               ),
           ],
         ),
         const SizedBox(height: 4),
-        const Text(
-          'Tap a language to translate the extracted text into it',
-          style: TextStyle(fontSize: 11.5, color: Colors.grey),
+        Text(
+          sourceSupported
+              ? 'Tap a language to translate the extracted text into it'
+              : 'This text was scanned in a language translation doesn\'t '
+                  'support yet — you can still view it as-is.',
+          style: const TextStyle(fontSize: 11.5, color: Colors.grey),
         ),
         const SizedBox(height: 8),
         SingleChildScrollView(
@@ -171,19 +186,36 @@ class _OcrResultScreenState extends State<OcrResultScreen> {
               final code = lang['code']!;
               final name = lang['name']!;
               final selected = code == current;
+              // A chip is only usable when it's the language already
+              // scanned (no translation needed) or both ends of the
+              // translation have an ML Kit model.
+              final enabled = code == _ocrProvider.selectedLanguage ||
+                  (sourceSupported && TranslationService.isSupported(code));
               return Padding(
                 padding: const EdgeInsets.only(right: 8),
-                child: ChoiceChip(
-                  label: Text(name),
-                  selected: selected,
-                  onSelected: isTranslating
-                      ? null
-                      : (_) => _ocrProvider.changeDisplayLanguage(code),
+                child: Opacity(
+                  opacity: enabled ? 1.0 : 0.4,
+                  child: ChoiceChip(
+                    label: Text(name),
+                    selected: selected,
+                    onSelected: (isTranslating || !enabled)
+                        ? null
+                        : (_) => _ocrProvider.changeDisplayLanguage(code),
+                  ),
                 ),
               );
             }).toList(),
           ),
         ),
+        if (_ocrProvider.translationStatus == TranslationStatus.done &&
+            _ocrProvider.translatedOnline)
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text(
+              'Translated online (the on-device model was unavailable).',
+              style: TextStyle(fontSize: 11.5, color: Colors.grey),
+            ),
+          ),
         if (_ocrProvider.translationStatus == TranslationStatus.error &&
             _ocrProvider.targetLanguage != _ocrProvider.selectedLanguage)
           Padding(
@@ -1190,6 +1222,8 @@ class _TamilTranslationSection extends StatelessWidget {
       builder: (context, ocrProvider, _) {
         final status = ocrProvider.translationStatus;
         final isTamilSource = ocrProvider.selectedLanguage == 'tamil';
+        final sourceSupported =
+            TranslationService.isSupported(ocrProvider.selectedLanguage);
 
         return Container(
           padding: const EdgeInsets.all(16),
@@ -1225,6 +1259,11 @@ class _TamilTranslationSection extends StatelessWidget {
                   'Already scanned in Tamil — no translation needed.',
                   style: TextStyle(fontSize: 12, color: Colors.grey),
                 )
+              else if (!sourceSupported)
+                const Text(
+                  'Translation isn\'t available for this scan\'s language yet.',
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                )
               else if (status == TranslationStatus.idle)
                 Text(
                   'Get this text in Tamil, whatever language it was scanned in.',
@@ -1255,7 +1294,7 @@ class _TamilTranslationSection extends StatelessWidget {
                 ),
               ],
 
-              if (!isTamilSource) ...[
+              if (!isTamilSource && sourceSupported) ...[
                 const SizedBox(height: 12),
                 SizedBox(
                   width: double.infinity,

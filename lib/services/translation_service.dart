@@ -1,4 +1,8 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:google_mlkit_translation/google_mlkit_translation.dart';
 
 /// Translates OCR-extracted text from one language to another (any pair
@@ -45,6 +49,13 @@ class TranslationService {
     }
   }
 
+  /// Whether [code] (one of our app's internal language codes) has an
+  /// ML Kit translation model at all — as either a source or a target.
+  /// Sanskrit and Nepali are scannable (OCR) but NOT translatable; the UI
+  /// should use this to disable those options up front instead of letting
+  /// the person tap them and hit [UnsupportedError].
+  static bool isSupported(String code) => _toTranslateLanguage(code) != null;
+
   /// General-purpose translate: [text] from [sourceLanguageCode] into
   /// [targetLanguageCode] — both our app's internal language codes (e.g.
   /// 'tamil', 'english'). Throws [UnsupportedError] if either side has
@@ -64,11 +75,13 @@ class TranslationService {
   /// every line in the document actually gets translated, not just the
   /// first chunk.
   static const int _maxChunkChars = 500;
+  static const Duration _modelDownloadTimeout = Duration(seconds: 60);
 
   static Future<String> translateText({
     required String text,
     required String sourceLanguageCode,
     required String targetLanguageCode,
+    void Function(String message)? onProgress,
   }) async {
     if (sourceLanguageCode == targetLanguageCode) return text;
 
@@ -85,16 +98,135 @@ class TranslationService {
       );
     }
 
-    final modelManager = OnDeviceTranslatorModelManager();
-    // Download both models if not already present (needs internet the
-    // first time only; cached on-device afterwards).
-    for (final lang in [sourceLang, targetLang]) {
-      final isDownloaded = await modelManager.isModelDownloaded(
-        _modelTag(lang),
-      );
-      if (!isDownloaded) {
-        await modelManager.downloadModel(_modelTag(lang));
+    lastTranslationWasOnline = false;
+
+    // 1) On-device ML Kit (private, works offline once the model is there).
+    Object firstError;
+    try {
+      return await _translateOnce(text, sourceLang, targetLang,
+          resetModels: false, onProgress: onProgress);
+    } catch (e) {
+      firstError = e;
+      debugPrint('On-device translation failed: $e');
+    }
+
+    // 2) A half-written model file ("No existing model file") is fixed by
+    // wiping and re-downloading it. A download that never completes
+    // (timeout) won't be, so skip straight to the fallback in that case.
+    if (firstError is! TimeoutException) {
+      try {
+        onProgress?.call('Retrying with a fresh language model…');
+        return await _translateOnce(text, sourceLang, targetLang,
+            resetModels: true, onProgress: onProgress);
+      } catch (e) {
+        debugPrint('On-device retry failed: $e');
       }
+    }
+
+    // 3) ✅ Last resort so translation still works when a model can't be
+    // downloaded (Tamil/Hindi kept stalling on some phones): translate
+    // online. NOTE this sends the text to Google's translate service, so
+    // the UI tells the person when it happened.
+    try {
+      onProgress?.call('On-device model unavailable — translating online…');
+      final result = await _translateOnline(
+          text, sourceLanguageCode, targetLanguageCode, onProgress);
+      lastTranslationWasOnline = true;
+      return result;
+    } catch (e) {
+      debugPrint('Online translation failed: $e');
+    }
+    throw firstError;
+  }
+
+  /// True when the most recent [translateText] call had to fall back to the
+  /// online service (i.e. the text left the device).
+  static bool lastTranslationWasOnline = false;
+
+  static const Map<String, String> _onlineCodes = {
+    'english': 'en',
+    'hindi': 'hi',
+    'tamil': 'ta',
+    'marathi': 'mr',
+    'chinese': 'zh-CN',
+    'japanese': 'ja',
+    'korean': 'ko',
+    'french': 'fr',
+    'german': 'de',
+    'spanish': 'es',
+  };
+
+  static Future<String> _translateOnline(
+    String text,
+    String sourceLanguageCode,
+    String targetLanguageCode,
+    void Function(String message)? onProgress,
+  ) async {
+    final sl = _onlineCodes[sourceLanguageCode];
+    final tl = _onlineCodes[targetLanguageCode];
+    if (sl == null || tl == null) {
+      throw UnsupportedError('No online translation for this language.');
+    }
+    final uri = Uri.https('translate.googleapis.com', '/translate_a/single',
+        {'client': 'gtx', 'sl': sl, 'tl': tl, 'dt': 't'});
+
+    final chunks = _splitIntoChunks(text);
+    final out = <String>[];
+    for (var i = 0; i < chunks.length; i++) {
+      final chunk = chunks[i];
+      if (chunk.trim().isEmpty) {
+        out.add(chunk);
+        continue;
+      }
+      onProgress?.call('Translating online ${i + 1}/${chunks.length}…');
+      final response = await http
+          .post(uri, body: {'q': chunk}).timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) {
+        throw StateError('Online translate returned ${response.statusCode}');
+      }
+      final data = jsonDecode(utf8.decode(response.bodyBytes)) as List;
+      final segments = data[0] as List;
+      out.add(segments.map((s) => (s as List)[0] ?? '').join());
+    }
+    return out.join('\n');
+  }
+
+  static Future<void> _ensureModel(
+    OnDeviceTranslatorModelManager manager,
+    TranslateLanguage lang, {
+    required bool reset,
+    void Function(String message)? onProgress,
+  }) async {
+    final tag = _modelTag(lang);
+    // English ships with ML Kit; never wipe it.
+    if (reset && lang != TranslateLanguage.english) {
+      try {
+        await manager.deleteModel(tag);
+      } catch (_) {}
+    }
+    if (await manager.isModelDownloaded(tag)) return;
+    onProgress?.call('Downloading $tag language model (one time, ~30MB)…');
+    // isWifiRequired defaults to true, which never finishes on mobile
+    // data — allow any network, and cap the wait so it can't spin forever.
+    final ok = await manager
+        .downloadModel(tag, isWifiRequired: false)
+        .timeout(_modelDownloadTimeout);
+    if (!ok) {
+      throw StateError('Could not download the $tag translation model.');
+    }
+  }
+
+  static Future<String> _translateOnce(
+    String text,
+    TranslateLanguage sourceLang,
+    TranslateLanguage targetLang, {
+    required bool resetModels,
+    void Function(String message)? onProgress,
+  }) async {
+    final modelManager = OnDeviceTranslatorModelManager();
+    for (final lang in [sourceLang, targetLang]) {
+      await _ensureModel(modelManager, lang,
+          reset: resetModels, onProgress: onProgress);
     }
 
     final translator = OnDeviceTranslator(
@@ -104,7 +236,9 @@ class TranslationService {
     try {
       final chunks = _splitIntoChunks(text);
       final translatedChunks = <String>[];
-      for (final chunk in chunks) {
+      final sw = Stopwatch()..start();
+      for (var i = 0; i < chunks.length; i++) {
+        final chunk = chunks[i];
         // Blank/whitespace-only chunks would just come back empty (or
         // sometimes error) from the translator — keep them as-is to
         // preserve the document's original spacing.
@@ -112,8 +246,11 @@ class TranslationService {
           translatedChunks.add(chunk);
           continue;
         }
+        onProgress?.call('Translating ${i + 1}/${chunks.length}…');
         translatedChunks.add(await translator.translateText(chunk));
       }
+      debugPrint('Translated ${chunks.length} chunks in '
+          '${sw.elapsedMilliseconds}ms');
       return translatedChunks.join('\n');
     } catch (e) {
       debugPrint('Translation failed: $e');
